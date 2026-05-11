@@ -1,0 +1,351 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id            String   @id
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // ── Role ──────────────────────────────────────────────────────────────
+  role String @default("USER")
+
+  // ── better-auth admin plugin fields ──────────────────────────────────
+  banned     Boolean?
+  banReason  String?
+  banExpires DateTime?
+
+  // ── Stripe billing ────────────────────────────────────────────────────
+  // stripeCustomerId is created lazily on first checkout attempt.
+  // stripeSubscriptionStatus mirrors Stripe's subscription.status values:
+  //   "active" | "trialing" | "past_due" | "canceled" | "incomplete" | "unpaid"
+  // Use hasAccess() in lib/stripe/subscription.ts to check entitlements —
+  // never compare stripeSubscriptionStatus directly in page/component code.
+  stripeCustomerId         String?   @unique
+  stripeSubscriptionId     String?   @unique
+  stripeSubscriptionStatus String?
+  stripePriceId            String?   // current plan's price ID
+  stripeCurrentPeriodEnd   DateTime? // when the current billing period ends
+
+  sessions Session[]
+  accounts Account[]
+
+  // CMS authorship — nullable so content survives user deletion
+  pages          Page[]         @relation("PageAuthor")
+  posts          Post[]         @relation("PostAuthor")
+  uploads        Media[]        @relation("MediaUploader")
+  contentEntries ContentEntry[] @relation("EntryAuthor")
+  auditLogs      AuditLog[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  userId                String
+  accountId             String
+  providerId            String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  STRIPE WEBHOOK EVENTS  (idempotency log)
+//
+//  Stripe may deliver the same webhook event more than once.
+//  We store each processed event ID here and skip events we've already seen.
+//  Rows are never updated — append-only.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model StripeWebhookEvent {
+  id          String   @id  // Stripe event ID, e.g. "evt_1ABC..."
+  type        String
+  processedAt DateTime @default(now())
+
+  @@index([processedAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  SHARED ENUM
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum PublishStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  PAGES  (block-based)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Page {
+  id              String        @id @default(cuid())
+  slug            String        @unique
+  title           String
+  description     String?
+  status          PublishStatus @default(DRAFT)
+  blocks          Json          @default("[]")
+  publishedBlocks Json?
+  publishedAt     DateTime?
+  seo             Json?
+  authorId        String?
+  author          User?         @relation("PageAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status])
+  @@index([slug])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  BLOG POSTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Post {
+  id           String        @id @default(cuid())
+  slug         String        @unique
+  title        String
+  excerpt      String?
+  content      Json          @default("{}")
+  coverImageId String?
+  coverImage   Media?        @relation("PostCover", fields: [coverImageId], references: [id], onDelete: SetNull)
+  status       PublishStatus @default(DRAFT)
+  publishedAt  DateTime?
+  authorId     String?
+  author       User?         @relation("PostAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  categoryId   String?
+  category     Category?     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  tags         TagsOnPosts[]
+  seo          Json?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([status, publishedAt])
+  @@index([slug])
+  @@index([categoryId])
+}
+
+model Category {
+  id          String  @id @default(cuid())
+  slug        String  @unique
+  name        String
+  description String?
+  posts       Post[]
+}
+
+model Tag {
+  id    String        @id @default(cuid())
+  slug  String        @unique
+  name  String
+  posts TagsOnPosts[]
+}
+
+model TagsOnPosts {
+  postId String
+  tagId  String
+  post   Post   @relation(fields: [postId], references: [id], onDelete: Cascade)
+  tag    Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([postId, tagId])
+  @@index([tagId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MEDIA  (Cloudinary-backed)
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum MediaType {
+  IMAGE
+  VIDEO
+  RAW
+}
+
+model Media {
+  id           String    @id @default(cuid())
+  publicId     String    @unique
+  url          String
+  resourceType MediaType @default(IMAGE)
+  format       String?
+  width        Int?
+  height       Int?
+  bytes        Int?
+  alt          String?
+  caption      String?
+  folder       String?
+  uploadedById String?
+  uploadedBy   User?     @relation("MediaUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  postCovers   Post[]    @relation("PostCover")
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([folder])
+  @@index([resourceType])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  FORMS + SUBMISSIONS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Form {
+  id               String           @id @default(cuid())
+  slug             String           @unique
+  name             String
+  description      String?
+  fields           Json             @default("[]")
+  submitButtonText String           @default("Submit")
+  successMessage   String           @default("Thanks! We'll be in touch.")
+  notifyEmails     String[]         @default([])
+  redirectUrl      String?
+  isEnabled        Boolean          @default(true)
+  submissions      FormSubmission[]
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+}
+
+model FormSubmission {
+  id        String   @id @default(cuid())
+  formId    String
+  form      Form     @relation(fields: [formId], references: [id], onDelete: Cascade)
+  data      Json
+  ipAddress String?
+  userAgent String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([formId, createdAt])
+  @@index([isRead])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  CUSTOM CONTENT TYPES
+// ─────────────────────────────────────────────────────────────────────────────
+
+model ContentType {
+  id          String         @id @default(cuid())
+  slug        String         @unique
+  name        String
+  pluralName  String
+  description String?
+  icon        String?
+  schema      Json           @default("[]")
+  isPublic    Boolean        @default(false)
+  entries     ContentEntry[]
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+}
+
+model ContentEntry {
+  id            String        @id @default(cuid())
+  contentTypeId String
+  contentType   ContentType   @relation(fields: [contentTypeId], references: [id], onDelete: Cascade)
+  slug          String?
+  data          Json
+  status        PublishStatus @default(DRAFT)
+  publishedAt   DateTime?
+  authorId      String?
+  author        User?         @relation("EntryAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@unique([contentTypeId, slug])
+  @@index([contentTypeId, status])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  SETTINGS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  AUDIT LOG
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String
+  entityId   String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([userId, createdAt])
+}
+
+// Add this model to your existing schema to track processed Stripe events.
+// Prevents duplicate processing if Stripe retries a webhook Inngest already
+// handled successfully.
+//
+// After adding, run: npx prisma migrate dev --name add-stripe-webhook-event
+// ─────────────────────────────────────────────────────────────────────────────
+
+model StripeWebhookEvent {
+  id             String   @id @default(cuid())
+  stripeEventId  String   @unique  // evt_xxx
+  eventType      String
+  processedAt    DateTime
+
+  @@index([stripeEventId])
+  @@map("stripe_webhook_events")
+}
